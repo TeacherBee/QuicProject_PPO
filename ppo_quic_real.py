@@ -163,8 +163,31 @@ class QUICEnv:
         
         return self.last_state["norm"]
 
-    def send_action(self, k):
-        """仅当State未响应时发送k，发送后标记为“已响应”"""
+    def send_action(self, k, is_training):
+        """发送动作k到C++端
+        Args:
+            k: 冗余比例，0~1之间的浮点数
+            is_training: 是否为训练模式（默认为True）
+        """
+        # 预测模式下强制发送，不检查响应标记
+        if not is_training:
+            try:
+                k_int = int(np.clip(k * 100, 0, 100))
+                k_bytes = struct.pack('!I', k_int)
+                if self.addr:
+                    self.sock.sendto(k_bytes, self.addr)
+                    print("[send action]")
+                    print(f"-------------- action : {k_int}")
+                    # 预测模式下返回状态，奖励为0，done=False
+                    next_state = self.last_state["norm"] if self.last_state else np.zeros(4, dtype=np.float32)
+                    return next_state, 0.0, False
+                else:
+                    return self.last_state["norm"], -1.0, True
+            except Exception as e:
+                print(f"发送动作异常: {e}")
+                return self.last_state["norm"], -1.0, True
+        
+        # 训练模式逻辑
         # 1. 校验：无地址/State已响应 → 不发送
         if self.addr is None or self.state_responded:
             # print("[Python] 无新State或已响应，跳过发送k值")
@@ -396,7 +419,7 @@ def train_ppo(ppo, env, episodes=30000, max_steps=1):  # max_steps改为1（关�
             action_np = action.cpu().detach().item()
 
             # 发送k值（仅当State未响应时）
-            next_state, reward, done = env.send_action(action_np)
+            next_state, reward, done = env.send_action(action_np, is_training=True)
 
             # 仅缓存有效样本
             if not env.state_responded:  # 避免重复缓存
@@ -487,15 +510,20 @@ def predict_ppo(ppo, env):
             k = action.cpu().item()
             k_percent = k * 100  # 转换为百分比
 
-            # 发送动作并打印信息
-            next_state, _, done = env.send_action(k)
-            sigma = env.last_state["metrics"]["sigma_per_mem"]
-            print(f"当前状态 | 带宽: {env.last_state['raw'][0]:.2f}MBps | RTT: {env.last_state['raw'][1]:.2f}ms | 丢包率: {env.last_state['raw'][2]:.2f}%")
-            print(f"预测结果 | 冗余比例k: {k_percent:.1f}% | 单位存储吞吐率: {sigma*1e6:.2f} (1e6·1/s)\n")
+            # 发送动作（预测模式）
+            next_state, _, done = env.send_action(k, is_training=False)
+            
+            # 打印信息
+            if env.last_state:
+                sigma = env.last_state["metrics"]["sigma_per_mem"]
+                print(f"当前状态 | 带宽: {env.last_state['raw'][0]:.2f}MBps | RTT: {env.last_state['raw'][1]:.2f}ms | 丢包率: {env.last_state['raw'][2]:.2f}%")
+                print(f"预测结果 | 冗余比例k: {k_percent:.1f}% | 单位存储吞吐率: {sigma*1e6:.2f} (1e6·1/s)\n")
+            else:
+                print("无有效状态数据")
             
             if done:
                 break
-            time.sleep(0.1)  # 每秒预测10次（匹配C++的统计频率）
+            time.sleep(1.0)  # 改为每秒预测1次（匹配C++的统计频率）
     except KeyboardInterrupt:
         print("=== 预测终止 ===")
     finally:
@@ -506,7 +534,7 @@ if __name__ == "__main__":
     # 配置
     HOST = "0.0.0.0"
     PORT = 8888
-    MODE = "train"  # "train" 或 "predict"
+    MODE = "predict"  # "train" 或 "predict"
     MODEL_PATH = "quic_ppo_k_model.pth"
 
     # 初始化环境
